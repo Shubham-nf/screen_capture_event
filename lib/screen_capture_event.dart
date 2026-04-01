@@ -14,14 +14,20 @@ class ScreenCaptureEvent {
     _channel.setMethodCallHandler((call) async {
       switch (call.method) {
         case "screenshot":
-          for (var callback in _screenshotListener) {
-            callback.call(call.arguments);
-          }
+          final filePath = (call.arguments as String?) ?? '';
+          Future.microtask(() {
+            for (var callback in _screenshotListener) {
+              callback.call(filePath);
+            }
+          });
           break;
         case "screenrecord":
-          for (var callback in _screenRecordListener) {
-            callback.call(call.arguments);
-          }
+          final recorded = (call.arguments as bool?) ?? false;
+          Future.microtask(() {
+            for (var callback in _screenRecordListener) {
+              callback.call(recorded);
+            }
+          });
           break;
         default:
       }
@@ -53,7 +59,9 @@ class ScreenCaptureEvent {
 
   ///Start watching capture behavior
   void watch() {
-    _channel.invokeMethod("watch");
+    _channel.invokeMethod("watch").catchError((_) {
+      // Keep old API surface even if a platform omits this method.
+    });
   }
 
   ///Dispose all listener on native side
@@ -63,6 +71,9 @@ class ScreenCaptureEvent {
 
   ///You can get record status to check if screenrecord still active
   Future<bool> isRecording() {
-    return _channel.invokeMethod("isRecording").then((value) => value ?? false);
+    return _channel
+        .invokeMethod("isRecording")
+        .then((value) => (value as bool?) ?? false)
+        .catchError((_) => false);
   }
 }

@@ -1,27 +1,29 @@
 package id.nizwar.screen_capture_event;
 
 import android.Manifest;
+import android.content.ContentResolver;
 import android.content.pm.PackageManager;
 import android.os.Build;
-import android.os.Environment;
-import android.os.FileObserver;
+import android.database.ContentObserver;
+import android.database.Cursor;
+import android.net.Uri;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.view.WindowManager;
-import android.webkit.MimeTypeMap;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
-import java.io.File;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Timer;
-import java.util.TimerTask;
+import java.util.Locale;
+import java.util.Set;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.activity.ActivityAware;
@@ -31,21 +33,29 @@ import io.flutter.plugin.common.MethodChannel;
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler;
 import io.flutter.plugin.common.MethodChannel.Result;
 
-import android.util.Log;
-
 /**
  * ScreenCaptureEventPlugin
  */
 public class ScreenCaptureEventPlugin implements FlutterPlugin, MethodCallHandler, ActivityAware {
     static int SCREEN_CAPTURE_PERMISSION = 101;
+    private static final long COALESCE_MS = 300L;
+    private static final long RECENT_WINDOW_MS = 3000L;
+    private static final long DUPLICATE_WINDOW_MS = 1500L;
+    private static final int MAX_RECENT_KEYS = 80;
+
     private MethodChannel channel;
-    private FileObserver fileObserver;
-    private Timer timeout = new Timer();
-    private final Map<String, FileObserver> watchModifier = new HashMap<>();
     private ActivityPluginBinding activityPluginBinding;
-    private Handler handler;
-    private boolean screenRecording = false;
-    private long tempSize = 0;
+    private ContentResolver contentResolver;
+    private ContentObserver screenshotObserver;
+    private HandlerThread observerThread;
+    private Handler observerHandler;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Set<String> recentKeys = new LinkedHashSet<>();
+    private boolean isWatching = false;
+    private long lastDispatchTsMs = 0L;
+    @Nullable
+    private Uri pendingUri;
+    private final Runnable scanRunnable = () -> processMediaStoreChange(pendingUri);
 
 
     @Override
@@ -60,255 +70,292 @@ public class ScreenCaptureEventPlugin implements FlutterPlugin, MethodCallHandle
 
         switch (call.method) {
             case "prevent_screenshot":
-                if ((boolean) call.arguments) {
-                    activityPluginBinding.getActivity().getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-                } else {
-                    activityPluginBinding.getActivity().getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                if (activityPluginBinding == null) {
+                    result.error("NO_ACTIVITY", "Activity is not attached", null);
+                    return;
                 }
+                if ((boolean) call.arguments) {
+                    activityPluginBinding.getActivity()
+                            .getWindow()
+                            .addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                } else {
+                    activityPluginBinding.getActivity()
+                            .getWindow()
+                            .clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                }
+                result.success(null);
                 break;
             case "isRecording":
-                result.success(screenRecording);
+                // Kept for API compatibility. Recording detection is intentionally disabled.
+                result.success(false);
                 break;
             case "request_permission":
-                if (ContextCompat.checkSelfPermission(activityPluginBinding.getActivity(), Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                    ActivityCompat.requestPermissions(activityPluginBinding.getActivity(), new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, 101);
+                if (activityPluginBinding == null) {
+                    result.error("NO_ACTIVITY", "Activity is not attached", null);
+                    return;
                 }
+                String permission = Build.VERSION.SDK_INT >= 33
+                        ? Manifest.permission.READ_MEDIA_IMAGES
+                        : Manifest.permission.READ_EXTERNAL_STORAGE;
+                if (ContextCompat.checkSelfPermission(activityPluginBinding.getActivity(), permission)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    ActivityCompat.requestPermissions(
+                            activityPluginBinding.getActivity(),
+                            new String[]{permission},
+                            SCREEN_CAPTURE_PERMISSION
+                    );
+                }
+                result.success(null);
                 break;
             case "watch":
-                handler = new Handler(Looper.getMainLooper());
-                updateScreenRecordStatus();
-
-                if (Build.VERSION.SDK_INT >= 29) {
-                    final List<File> files = new ArrayList<>();
-                    final List<String> paths = new ArrayList<>();
-                    for (Path path : Path.values()) {
-                        files.add(new File(path.getPath()));
-                        paths.add(path.getPath());
-                    }
-                    fileObserver = new FileObserver(files) {
-                        @Override
-                        public void onEvent(int event, final String filename) {
-                            for (String fullPath : paths) {
-                                File file = new File(fullPath + filename);
-                                if (file.exists()) {
-                                    String mime = getMimeType(file.getPath());
-                                    if (mime != null) {
-                                        if (event == FileObserver.CREATE || event == FileObserver.MODIFY) {
-                                            if (mime.contains("video")) {
-                                                setScreenRecordStatus(true);
-                                                updateScreenRecordStatus();
-                                            } else if (mime.contains("image")) {
-                                                handler.post(() -> {
-                                                    channel.invokeMethod("screenshot", file.getPath());
-                                                });
-                                            }
-                                        }else{
-                                            if (mime.contains("video")) {
-                                                stopAllRecordWatcher();
-                                                setScreenRecordStatus(false);
-                                                updateScreenRecordStatus();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            }
-                    };
-                    fileObserver.startWatching();
-                } else {
-                    for (final Path path : Path.values()) {
-                        fileObserver = new FileObserver(path.getPath()) {
-                            @Override
-                            public void onEvent(int event, final String filename) {
-                                File file = new File(path.getPath() + filename);
-                                if (file.exists()) {
-                                    String mime = getMimeType(file.getPath());
-                                    if (mime != null) {
-                                        if (event == FileObserver.CREATE || event == FileObserver.MODIFY) {
-                                            if (mime.contains("video")) {
-                                                setScreenRecordStatus(true);
-                                                updateScreenRecordStatus();
-                                            } else if (mime.contains("image")) {
-                                                handler.post(() -> {
-                                                    channel.invokeMethod("screenshot", file.getPath());
-                                                });
-                                            }
-                                        }else{
-                                            if (mime.contains("video")) {
-                                                stopAllRecordWatcher();
-                                                setScreenRecordStatus(false);
-                                                updateScreenRecordStatus();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        };
-                        fileObserver.startWatching();
-                    }
-                }
+                startScreenshotObserver();
+                result.success(null);
                 break;
             case "dispose":
-                if (fileObserver != null) fileObserver.stopWatching();
-                for (Map.Entry<String, FileObserver> stringObjectEntry : watchModifier.entrySet()) {
-                    stringObjectEntry.getValue().stopWatching();
-                }
-                watchModifier.clear();
+                stopScreenshotObserver();
+                result.success(null);
                 break;
             default:
+                result.notImplemented();
         }
     }
 
-    private void stopAllRecordWatcher() {
-        for (Map.Entry<String, FileObserver> stringObjectEntry : watchModifier.entrySet()) {
-            stringObjectEntry.getValue().stopWatching();
-        }
-        watchModifier.clear();
-        setScreenRecordStatus(false);
+    private void startScreenshotObserver() {
+        if (activityPluginBinding == null || isWatching) return;
+        contentResolver = activityPluginBinding.getActivity().getContentResolver();
+        observerThread = new HandlerThread("sce-media-observer");
+        observerThread.start();
+        observerHandler = new Handler(observerThread.getLooper());
+        screenshotObserver = new ContentObserver(observerHandler) {
+            @Override
+            public void onChange(boolean selfChange, @Nullable Uri uri) {
+                onMediaStoreChanged(uri);
+            }
+
+            @Override
+            public void onChange(boolean selfChange) {
+                onMediaStoreChanged(null);
+            }
+        };
+        contentResolver.registerContentObserver(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                true,
+                screenshotObserver
+        );
+        isWatching = true;
     }
 
-    private void updateScreenRecordStatus() {
-        List<String> paths = new ArrayList<>();
-        for (Path path : Path.values()) {
-            paths.add(path.getPath());
-        }
-        for (int i = 0; i < paths.size(); i++) {
-            String fullPath = paths.get(i);
-            File newFile = getLastModified(fullPath);
-            if (newFile != null) {
-                String mime = getMimeType(newFile.getPath());
-                if (mime != null) {
-                    if (mime.contains("video") && !watchModifier.containsKey(newFile.getPath())) {
-                        FileObserver fileObserver;
-                        if (android.os.Build.VERSION.SDK_INT >= 29) {
-                            fileObserver = new FileObserver(newFile) {
-                                @Override
-                                public void onEvent(int event, @Nullable String path) {
-                                    handleUpdateScreenRecordEvent(event, newFile);
-                                }
-                            };
-                        } else {
-                            fileObserver = new FileObserver(newFile.getPath()) {
-                                @Override
-                                public void onEvent(int event, @Nullable String path) {
-                                    handleUpdateScreenRecordEvent(event, newFile);
-                                }
-                            };
-                        }
-                        watchModifier.put(newFile.getPath(), fileObserver);
-
-                        FileObserver watch = watchModifier.get(newFile.getPath());
-                        if (watch != null) watch.startWatching();
-                    }
-                }
+    private void stopScreenshotObserver() {
+        isWatching = false;
+        if (contentResolver != null && screenshotObserver != null) {
+            try {
+                contentResolver.unregisterContentObserver(screenshotObserver);
+            } catch (Exception ignored) {
             }
         }
+        screenshotObserver = null;
+        contentResolver = null;
+        if (observerThread != null) {
+            observerThread.quitSafely();
+            observerThread = null;
+        }
+        observerHandler = null;
+        recentKeys.clear();
+        lastDispatchTsMs = 0L;
+        pendingUri = null;
     }
 
-    private void handleUpdateScreenRecordEvent(int event, File newFile) {
-        long curSize = newFile.length();
-        if (curSize > tempSize) {
-            if (timeout != null) {
-                try {
-                    timeout.cancel();
-                    timeout = null;
-                } catch (Exception ignored) {
-                }
+    private void onMediaStoreChanged(@Nullable Uri uri) {
+        if (observerHandler == null) return;
+        if (!isRelevantImageUri(uri)) return;
+        pendingUri = uri;
+        observerHandler.removeCallbacks(scanRunnable);
+        observerHandler.postDelayed(scanRunnable, COALESCE_MS);
+    }
+
+    private void processMediaStoreChange(@Nullable Uri uri) {
+        long nowMs = System.currentTimeMillis();
+        ScreenshotEntry latest = queryImage(uri);
+        if (latest == null) return;
+        if (!isLikelyScreenshot(latest)) return;
+        if (!isRecentEnough(latest, nowMs)) return;
+        if (!shouldDispatch(latest, nowMs)) return;
+
+        final String payload = latest.contentUri.toString();
+        mainHandler.post(() -> {
+            if (channel != null) {
+                channel.invokeMethod("screenshot", payload);
             }
-            setScreenRecordStatus(event == FileObserver.MODIFY);
-            tempSize = newFile.length();
-        }
-        if (timeout == null) {
-            timeout = new Timer();
-            timeout.schedule(new TimerTask() {
-                @Override
-                public void run() {
-                    if (watchModifier.containsKey(newFile.getPath())) {
-                        setScreenRecordStatus(curSize != tempSize);
-                    }
-                }
-            }, 1500);
+        });
+    }
+
+    @Nullable
+    private ScreenshotEntry queryImage(@Nullable Uri uri) {
+        ScreenshotEntry byUri = queryByUri(uri);
+        if (byUri != null) return byUri;
+        return queryLatestImage();
+    }
+
+    @Nullable
+    private ScreenshotEntry queryByUri(@Nullable Uri uri) {
+        if (contentResolver == null || uri == null) return null;
+        return queryImageInternal(uri, null);
+    }
+
+    @Nullable
+    private ScreenshotEntry queryLatestImage() {
+        if (contentResolver == null) return null;
+        return queryImageInternal(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                MediaStore.Images.Media.DATE_ADDED + " DESC, " + MediaStore.Images.Media._ID + " DESC"
+        );
+    }
+
+    @Nullable
+    private ScreenshotEntry queryImageInternal(@NonNull Uri uri, @Nullable String sortOrder) {
+        if (contentResolver == null) return null;
+        String[] projection = buildProjection();
+        Cursor cursor = null;
+        try {
+            cursor = contentResolver.query(
+                    uri,
+                    projection,
+                    null,
+                    null,
+                    sortOrder
+            );
+            if (cursor == null || !cursor.moveToFirst()) return null;
+
+            long id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID));
+            long dateAddedSec = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED));
+            int nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME);
+            String displayName = nameIdx >= 0 ? cursor.getString(nameIdx) : "";
+            int relativePathIdx = cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH);
+            String relativePath = relativePathIdx >= 0 ? cursor.getString(relativePathIdx) : "";
+
+            Uri contentUri = Uri.withAppendedPath(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    String.valueOf(id)
+            );
+            return new ScreenshotEntry(id, dateAddedSec, displayName, relativePath, contentUri);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (cursor != null) cursor.close();
         }
     }
 
-    void setScreenRecordStatus(boolean value) {
-        if (screenRecording != value) {
-            new Handler(Looper.getMainLooper()).post(() -> {
-                screenRecording = value;
-                channel.invokeMethod("screenrecord", value);
-            });
+    private boolean isLikelyScreenshot(@NonNull ScreenshotEntry entry) {
+        String name = safeLower(entry.displayName);
+        String relativePath = safeLower(entry.relativePath);
+        return name.contains("screenshot")
+                || name.contains("screen_shot")
+                || name.contains("screen capture")
+                || name.contains("截屏")
+                || name.contains("截图")
+                || relativePath.contains("screenshot")
+                || relativePath.contains("screenshots")
+                || relativePath.contains("screen_shot")
+                || relativePath.contains("screen capture");
+    }
+
+    private boolean isRecentEnough(@NonNull ScreenshotEntry entry, long nowMs) {
+        long tsMs = entry.dateAddedSec * 1000L;
+        return tsMs > 0 && (nowMs - tsMs) <= RECENT_WINDOW_MS;
+    }
+
+    private boolean shouldDispatch(@NonNull ScreenshotEntry entry, long nowMs) {
+        if (nowMs - lastDispatchTsMs < DUPLICATE_WINDOW_MS) return false;
+        long tsMs = entry.dateAddedSec * 1000L;
+        String key = entry.id + ":" + tsMs;
+        if (recentKeys.contains(key)) return false;
+        recentKeys.add(key);
+        trimRecentKeys();
+        lastDispatchTsMs = nowMs;
+        return true;
+    }
+
+    private boolean isRelevantImageUri(@Nullable Uri uri) {
+        if (uri == null) return true;
+        String s = uri.toString().toLowerCase(Locale.US);
+        String imageRoot = MediaStore.Images.Media.EXTERNAL_CONTENT_URI.toString().toLowerCase(Locale.US);
+        return s.startsWith(imageRoot) || s.contains("/images/");
+    }
+
+    private String[] buildProjection() {
+        List<String> fields = new ArrayList<>();
+        fields.add(MediaStore.Images.Media._ID);
+        fields.add(MediaStore.Images.Media.DATE_ADDED);
+        fields.add(MediaStore.Images.Media.DISPLAY_NAME);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            fields.add(MediaStore.Images.Media.RELATIVE_PATH);
+        }
+        return fields.toArray(new String[0]);
+    }
+
+    private void trimRecentKeys() {
+        if (recentKeys.size() <= MAX_RECENT_KEYS) return;
+        Iterator<String> iterator = recentKeys.iterator();
+        while (recentKeys.size() > MAX_RECENT_KEYS && iterator.hasNext()) {
+            iterator.next();
+            iterator.remove();
         }
     }
 
     @Override
     public void onDetachedFromEngine(@NonNull FlutterPluginBinding binding) {
-    }
-    public static String getMimeType(String url) {
- 
-        // Validate extension
-        int lastDotIndex = url.lastIndexOf('.');
-        if (lastDotIndex >= 0 && lastDotIndex < url.length() - 1) {
-            String extension = url.substring(lastDotIndex + 1);
-            return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
-
+        stopScreenshotObserver();
+        if (channel != null) {
+            channel.setMethodCallHandler(null);
+            channel = null;
         }
-
-        return null;
-    }
-    public static File getLastModified(String directoryFilePath) {
-        File directory = new File(directoryFilePath);
-        if (directory.listFiles() == null) return null;
-        File[] files = directory.listFiles(File::isFile);
-        long lastModifiedTime = Long.MIN_VALUE;
-        File chosenFile = null;
-
-        if (files != null) {
-            for (File file : files) {
-                if (file.lastModified() > lastModifiedTime) {
-                    chosenFile = file;
-                    lastModifiedTime = file.lastModified();
-                }
-            }
-        }
-
-        return chosenFile;
     }
 
     @Override
     public void onAttachedToActivity(@NonNull ActivityPluginBinding binding) {
         activityPluginBinding = binding;
-
     }
 
     @Override
     public void onDetachedFromActivityForConfigChanges() {
-
+        stopScreenshotObserver();
+        activityPluginBinding = null;
     }
 
     @Override
     public void onReattachedToActivityForConfigChanges(@NonNull ActivityPluginBinding binding) {
-
+        activityPluginBinding = binding;
     }
 
     @Override
     public void onDetachedFromActivity() {
-
+        stopScreenshotObserver();
+        activityPluginBinding = null;
     }
 
-    public enum Path {
-        DCIMSAMSUNG(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM) + File.separator + "Screen recordings" + File.separator),
-        DCIM(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM) + File.separator + "Screenshots" + File.separator),
-        PICTURES(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES) + File.separator + "Screenshots" + File.separator);
-
-        final private String path;
-
-        public String getPath() {
-            return path;
-        }
-
-        Path(String path) {
-            this.path = path;
-        }
+    private String safeLower(@Nullable String value) {
+        return value == null ? "" : value.toLowerCase(Locale.US);
     }
 
+    private static final class ScreenshotEntry {
+        final long id;
+        final long dateAddedSec;
+        final String displayName;
+        final String relativePath;
+        final Uri contentUri;
+
+        ScreenshotEntry(
+                long id,
+                long dateAddedSec,
+                String displayName,
+                String relativePath,
+                Uri contentUri
+        ) {
+            this.id = id;
+            this.dateAddedSec = dateAddedSec;
+            this.displayName = displayName;
+            this.relativePath = relativePath;
+            this.contentUri = contentUri;
+        }
+    }
 }
